@@ -40,11 +40,17 @@ jobs:
           # (not a 3rd-party network like EarnKaro/GrabCash/INRDeals).
           FLIPKART_AFFILIATE_ID: ${{ secrets.FLIPKART_AFFILIATE_ID }}
           FLIPKART_AFFILIATE_TOKEN: ${{ secrets.FLIPKART_AFFILIATE_TOKEN }}
+          # --- INRDeals (real, already-active account: gho479269418) ---
+          # Add these under Settings -> Secrets and variables -> Actions
+          # to turn on real live coupon codes (and, once the Deal Feed
+          # endpoint is confirmed, real product listings too).
+          INRDEALS_API_TOKEN: ${{ secrets.INRDEALS_API_TOKEN }}
+          INRDEALS_USERNAME: ${{ secrets.INRDEALS_USERNAME }}
         run: node scripts/update-catalog.js
 
-      - name: Commit auto-products.js / price-history.js if changed
+      - name: Commit auto-products.js / price-history.js / coupons.js if changed
         run: |
-          git add auto-products.js price-history.js
+          git add auto-products.js price-history.js coupons.js
           if git diff --cached --quiet; then
             echo "No changes — nothing to commit."
           else
