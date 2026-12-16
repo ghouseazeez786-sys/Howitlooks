@@ -867,7 +867,10 @@ PRODUCTS.forEach((p,i)=>{ p.imgFallback = productArt(p, PALETTE_BG[i%PALETTE_BG.
 /* Same safe-fallback pattern as AUTO_PRODUCTS above: harmless if
    price-history.js / coupons.js are missing, still empty, or fail to load. */
 const PRICE_HISTORY_SAFE = (typeof PRICE_HISTORY!=='undefined' && PRICE_HISTORY && typeof PRICE_HISTORY==='object') ? PRICE_HISTORY : {};
-const COUPONS_SAFE = (typeof COUPONS!=='undefined' && Array.isArray(COUPONS)) ? COUPONS : [];
+const COUPONS_SAFE = [
+  ...(typeof COUPONS!=='undefined' && Array.isArray(COUPONS) ? COUPONS : []),
+  ...(typeof MANUAL_COUPONS!=='undefined' && Array.isArray(MANUAL_COUPONS) ? MANUAL_COUPONS : []),
+];
 // Only "auto-" prefixed products (ones actually returned by a live Amazon
 // PA-API / Flipkart Affiliate API call — see scripts/update-catalog.js)
 // ever have a genuine price history. Howitlooks never estimates or invents
