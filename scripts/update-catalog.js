@@ -1,20 +1,25 @@
 #!/usr/bin/env node
 /**
  * Refreshes AUTO_PRODUCTS (auto-products.js) with live Electronics & Home
- * Appliances listings from Amazon's PA-API and Flipkart's Affiliate API.
+ * Appliances listings from Amazon's PA-API and Flipkart's Affiliate API,
+ * refreshes COUPONS (coupons.js) with real live codes from the INRDeals
+ * Coupon Feed API, and (experimentally) tries the INRDeals Deal Feed for
+ * real product listings too.
  *
  * Safe by design:
- *  - Only ever writes auto-products.js. Never touches the hand-curated
- *    BASE_PRODUCTS list inside index.html.
- *  - If a source's credentials aren't set yet (e.g. Amazon PA-API isn't
- *    unlocked until the Associates account gets 3 qualifying sales), that
- *    source is skipped with a clear log line — the run doesn't fail.
- *  - If every source returns nothing this run, the existing auto-products.js
- *    is left untouched rather than being overwritten with an empty file.
+ *  - Only ever writes auto-products.js / coupons.js. Never touches the
+ *    hand-curated BASE_PRODUCTS list inside index.html, and never touches
+ *    the MANUAL_COUPONS array inside coupons.js (that one's yours to edit
+ *    by hand — see the comment in coupons.js).
+ *  - If a source's credentials aren't set yet, that source is skipped with
+ *    a clear log line — the run doesn't fail.
+ *  - If every source returns nothing this run, the existing files are left
+ *    untouched rather than being overwritten with something empty.
  *
  * Run manually to test:
  *   AMAZON_ACCESS_KEY=... AMAZON_SECRET_KEY=... AMAZON_PARTNER_TAG=... \
  *   FLIPKART_AFFILIATE_ID=... FLIPKART_AFFILIATE_TOKEN=... \
+ *   INRDEALS_API_TOKEN=... INRDEALS_USERNAME=gho479269418 \
  *   node scripts/update-catalog.js
  */
 
@@ -23,6 +28,7 @@ const path = require('path');
 
 const OUT_FILE = path.join(__dirname, '..', 'auto-products.js');
 const HISTORY_FILE = path.join(__dirname, '..', 'price-history.js');
+const COUPONS_FILE = path.join(__dirname, '..', 'coupons.js');
 const ITEM_COUNT_PER_SEARCH = 10;
 const MAX_HISTORY_POINTS = 180; // ~6 months of daily snapshots per product
 
@@ -141,6 +147,183 @@ async function fetchAmazonElectronicsAndAppliances() {
   return results;
 }
 
+// ---------------------------------------------------------------------------
+// INRDeals — real APIs this account already has live access to (confirmed
+// via inrdeals.com/account/settings -> Tools -> API -> API Documentation,
+// checked 2026-12-16). Publisher ID / username: gho479269418.
+// ---------------------------------------------------------------------------
+
+function decodeHtmlText(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/<[^>]*>/g, '') // strip any embedded HTML tags — keep this plain text, never innerHTML'd raw
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeDate(raw) {
+  if (!raw) return undefined;
+  const m = String(raw).match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : undefined;
+}
+
+function loadManualCoupons() {
+  try {
+    if (!fs.existsSync(COUPONS_FILE)) return [];
+    const text = fs.readFileSync(COUPONS_FILE, 'utf8');
+    const match = text.match(/const MANUAL_COUPONS\s*=\s*(\[[\s\S]*?\]);/);
+    if (!match) return [];
+    // Deliberately NOT JSON.parse: a human hand-editing this file (per the
+    // example in the banner comment) will naturally write plain JS object
+    // literals — single-quoted strings, unquoted keys, maybe a trailing
+    // comma — which is valid JS but invalid JSON. Evaluating it as JS
+    // instead means a hand-added coupon never silently gets wiped on the
+    // next auto-refresh just because of quote style. Safe here because
+    // this is the repo owner's own local file, not remote/untrusted input.
+    const list = new Function(`"use strict"; return (${match[1]});`)();
+    return Array.isArray(list) ? list : [];
+  } catch (err) {
+    console.log('[inrdeals-coupons] Could not read existing MANUAL_COUPONS (check it for a syntax error) — leaving it as-is rather than risking data loss:', err.message);
+    return 'KEEP_EXISTING_FILE_UNCHANGED';
+  }
+}
+
+// Real, documented endpoint: GET https://inrdeals.com/api/v1/coupon-feed
+// Only pulls stores where THIS INRDeals account (gho479269418) has a
+// confirmed ACTIVE campaign — verified directly in the dashboard under
+// Tools > Partnered Store > search by store name. Add a store's numeric ID
+// here (see the store list in INRDeals' API docs) only after confirming its
+// Campaign Status shows ACTIVE for this account — don't add one just
+// because INRDeals supports that merchant in general.
+const INRDEALS_RELEVANT_STORE_IDS = [
+  193, // Myntra — confirmed ACTIVE, 2026-12-16
+];
+
+async function fetchInrdealsCoupons() {
+  const { INRDEALS_API_TOKEN, INRDEALS_USERNAME } = process.env;
+  if (!INRDEALS_API_TOKEN || !INRDEALS_USERNAME) {
+    console.log('[inrdeals-coupons] Skipping — INRDEALS_API_TOKEN / INRDEALS_USERNAME secrets not set yet.');
+    return null; // null = "couldn't even try this run" (keep existing coupons.js untouched)
+  }
+
+  const results = [];
+  for (const storeId of INRDEALS_RELEVANT_STORE_IDS) {
+    let page = 1;
+    let lastPage = 1;
+    do {
+      try {
+        const url = `https://inrdeals.com/api/v1/coupon-feed?token=${encodeURIComponent(INRDEALS_API_TOKEN)}&id=${encodeURIComponent(INRDEALS_USERNAME)}&store_id=${storeId}&page=${page}`;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const pageData = (data && data.result && data.result.data) || [];
+        lastPage = (data && data.result && data.result.last_page) || 1;
+        for (const entry of pageData) {
+          if (!entry.coupon_code) continue; // only real, copyable codes — skip code-less "deal" entries
+          results.push({
+            store: (entry.logo && entry.logo.store_name) || 'Store',
+            code: String(entry.coupon_code).trim(),
+            desc: decodeHtmlText(entry.offer || entry.label || 'Special offer'),
+            validTill: normalizeDate(entry.expire_date),
+          });
+        }
+        console.log(`[inrdeals-coupons] store ${storeId} page ${page}/${lastPage}: ${pageData.length} entries, ${results.length} usable so far.`);
+      } catch (err) {
+        console.log(`[inrdeals-coupons] store ${storeId} page ${page} failed:`, (err && err.message) || err);
+        break;
+      }
+      page++;
+    } while (page <= lastPage);
+  }
+  return results;
+}
+
+// EXPERIMENTAL — unverified endpoint. The "Deal Feed" product API's exact
+// URL/params/response shape hadn't been confirmed from INRDeals' own docs
+// as of 2026-12-16 (only the Coupon Feed's docs were available). This
+// guesses the same /api/v1/... pattern as the Coupon Feed. If the guess is
+// wrong, this just logs an error and returns [] — it can NEVER break the
+// rest of the run or write fabricated data. Once you get the real Deal
+// Feed docs from INRDeals, update the URL/field names below to match.
+async function fetchInrdealsDeals() {
+  const { INRDEALS_API_TOKEN, INRDEALS_USERNAME } = process.env;
+  if (!INRDEALS_API_TOKEN || !INRDEALS_USERNAME) {
+    console.log('[inrdeals-deals] Skipping — INRDEALS_API_TOKEN / INRDEALS_USERNAME secrets not set yet.');
+    return [];
+  }
+  const results = [];
+  for (const storeId of INRDEALS_RELEVANT_STORE_IDS) {
+    try {
+      const url = `https://inrdeals.com/api/v1/deal-feed?token=${encodeURIComponent(INRDEALS_API_TOKEN)}&id=${encodeURIComponent(INRDEALS_USERNAME)}&store_id=${storeId}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status} — endpoint/params not confirmed yet, see comment above this function`);
+      const data = await res.json();
+      const pageData = (data && data.result && data.result.data) || [];
+      for (const entry of pageData) {
+        // Field names guessed by analogy with the Coupon Feed response —
+        // adjust once the real Deal Feed sample response is available.
+        const name = entry.title || entry.name || entry.offer;
+        const price = entry.price || entry.selling_price || entry.sale_price;
+        const mrp = entry.mrp || entry.maximum_retail_price || price;
+        const id = entry.id || entry.product_id;
+        if (!name || !price || !id) continue;
+        results.push({
+          id: `auto-inr-${storeId}-${id}`,
+          name,
+          cat: 'deals',
+          price: Math.round(Number(price)),
+          mrp: Math.round(Number(mrp)),
+          source: 'inrdeals',
+        });
+      }
+      console.log(`[inrdeals-deals] store ${storeId}: got ${pageData.length} entries.`);
+    } catch (err) {
+      console.log(`[inrdeals-deals] store ${storeId} failed (expected until the real endpoint is confirmed):`, (err && err.message) || err);
+    }
+  }
+  return results;
+}
+
+function writeCoupons(autoItems) {
+  const manual = loadManualCoupons();
+  if (manual === 'KEEP_EXISTING_FILE_UNCHANGED') {
+    console.log('[inrdeals-coupons] Skipping the coupons.js write entirely this run, to avoid losing your MANUAL_COUPONS — fix the syntax error logged above, then it will resume updating.');
+    return;
+  }
+  const banner = `/* ------------------------------------------------------------------------
+   Deals & Coupon Codes.
+
+   COUPONS below is AUTO-GENERATED by .github/workflows/update-catalog.yml
+   via scripts/update-catalog.js — do not hand-edit it, your changes will
+   be overwritten on the next run. Last refreshed: ${new Date().toISOString()}
+   Pulled live from the INRDeals Coupon Feed API
+   (https://inrdeals.com/api/v1/coupon-feed) for merchants where this
+   INRDeals account has a confirmed active campaign — see
+   INRDEALS_RELEVANT_STORE_IDS in scripts/update-catalog.js. Never invented
+   or estimated.
+
+   Want to add a code from somewhere this feed doesn't cover (e.g. a store
+   not on INRDeals)? Add it to MANUAL_COUPONS below instead — that array is
+   yours, auto-refreshes never touch it. Use this shape:
+     {
+       store: 'Flipkart',
+       code: 'SAVE500',
+       desc: 'Flat ₹500 off on orders above ₹2,999',
+       validTill: '2026-12-31',  // optional
+     },
+   Remove a manual entry as soon as you notice it's expired — there's no
+   automatic expiry check on MANUAL_COUPONS.
+   ------------------------------------------------------------------------ */\n`;
+  const content = `${banner}const COUPONS = ${JSON.stringify(autoItems, null, 2)};\n\n`
+    + `const MANUAL_COUPONS = ${JSON.stringify(manual, null, 2)};\n`;
+  fs.writeFileSync(COUPONS_FILE, content, 'utf8');
+}
+
 async function fetchFlipkartElectronicsAndAppliances() {
   const { FLIPKART_AFFILIATE_ID, FLIPKART_AFFILIATE_TOKEN } = process.env;
   if (!FLIPKART_AFFILIATE_ID || !FLIPKART_AFFILIATE_TOKEN) {
@@ -190,15 +373,24 @@ async function fetchFlipkartElectronicsAndAppliances() {
 }
 
 (async () => {
-  const [amazonItems, flipkartItems] = await Promise.all([
+  const [amazonItems, flipkartItems, inrdealsDealItems, inrdealsCoupons] = await Promise.all([
     fetchAmazonElectronicsAndAppliances(),
     fetchFlipkartElectronicsAndAppliances(),
+    fetchInrdealsDeals(),
+    fetchInrdealsCoupons(),
   ]);
 
-  const fresh = [...amazonItems, ...flipkartItems];
+  if (inrdealsCoupons === null) {
+    console.log('[inrdeals-coupons] Leaving coupons.js untouched (no credentials this run).');
+  } else {
+    writeCoupons(inrdealsCoupons);
+    console.log(`Wrote ${inrdealsCoupons.length} real coupon(s) to ${COUPONS_FILE} (MANUAL_COUPONS preserved).`);
+  }
+
+  const fresh = [...amazonItems, ...flipkartItems, ...inrdealsDealItems];
 
   if (fresh.length === 0) {
-    console.log('No live data from either source this run — leaving auto-products.js and price-history.js untouched.');
+    console.log('No live product data from any source this run — leaving auto-products.js and price-history.js untouched.');
     process.exit(0);
   }
 
